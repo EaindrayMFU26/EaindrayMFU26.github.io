@@ -21,6 +21,12 @@ export default defineConfig(({ mode }) => {
 				/** Password for the admin panel. Set it with `npm run set-admin-key`. */
 				ADMIN_KEY: bindings.secret(),
 				ORIGINS: bindings.text(dev ? `${SITE},${LOCAL}` : SITE),
+				/**
+				 * At most 60 beacons a minute per network for each of /v, /l and /e, so one machine cannot
+				 * flood the database. A visitor sends about 3 a minute, so a shared campus or office network
+				 * still fits about 20 people at once; past that, extra visits are skipped, never errors.
+				 */
+				BEACON_LIMIT: bindings.rateLimit({ namespace: "20261201", simple: { limit: 60, period: 60 } }),
 				/** Turns on the sample-data endpoint, only during local development. */
 				DEV_TOOLS: dev && bindings.text("1"),
 			},

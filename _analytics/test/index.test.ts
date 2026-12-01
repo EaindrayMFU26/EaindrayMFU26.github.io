@@ -51,3 +51,41 @@ it("counts a visit with time, sections and a click, and ignores bots and other s
 	expect(data.events).toEqual([expect.objectContaining({ name: "cv", n: 1 })]);
 	expect(data.live).toBe(1);
 });
+
+it("keeps markup and junk out of visitor-supplied fields", async () => {
+	const id = "test-view-0002";
+	const evil = "<img src=x onerror=alert(1)>";
+	expect((await beacon("/v", { id, s: evil, r: "github.com", bl: evil })).status).toBe(204);
+	expect((await beacon("/v", { id: "test-view-0003", r: "evil<script>.example" })).status).toBe(204);
+	expect((await beacon("/e", { id, n: "cert", l: `${evil}Agentic AI` })).status).toBe(204);
+	await new Promise((r) => setTimeout(r, 200));
+
+	const res = await statsWith("local-test-key");
+	const data = (await res.json()) as {
+		refs: { k: string | null }[];
+		events: { name: string; label: string | null }[];
+		recent: { ref: string | null }[];
+	};
+	const text = JSON.stringify(data);
+	expect(text).not.toContain("<");
+	expect(text).not.toContain(">");
+	// An invalid ?ref= falls back to the referrer; an invalid referrer counts as direct.
+	expect(data.refs.map((r) => r.k)).toContain("GitHub");
+	expect(data.refs.map((r) => r.k)).not.toContain("evil<script>.example");
+	expect(data.events).toContainEqual(expect.objectContaining({ name: "cert", label: "img src=x onerror=alert(1)Agentic AI" }));
+});
+
+it("refuses an oversized beacon before reading it", async () => {
+	const res = await beacon("/v", { id: "test-view-0004", pad: "x".repeat(5000) });
+	expect(res.status).toBe(400);
+});
+
+it("limits how many beacons one network can send a minute", async () => {
+	const headers = { "CF-Connecting-IP": "203.0.113.9" };
+	const statuses: number[] = [];
+	for (let i = 0; i < 70; i++) statuses.push((await beacon("/e", { id: "test-view-0005", n: "cv" }, headers)).status);
+	expect(statuses.slice(0, 60).every((s) => s === 204)).toBe(true);
+	expect(statuses.slice(60)).toContain(429);
+	// Other paths have their own budget.
+	expect((await beacon("/l", { id: "test-view-0005", s: 5, d: 1 }, headers)).status).toBe(204);
+});

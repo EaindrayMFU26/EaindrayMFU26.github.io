@@ -69,6 +69,9 @@ export default {
 				if (!origins.includes(origin)) return new Response(null, { status: 403, headers: cors });
 				const ua = req.headers.get("User-Agent") ?? "";
 				if (BOT_UA.test(ua)) return new Response(null, { status: 204, headers: cors });
+				if (!(await underLimit(env, `${req.headers.get("CF-Connecting-IP") ?? ""}|${url.pathname}`))) {
+					return new Response(null, { status: 429, headers: cors });
+				}
 				const body = await readJson(req);
 				if (!body) return new Response(null, { status: 400, headers: cors });
 				ctx.waitUntil(record(url.pathname, body, req, env, ua).catch((e: unknown) => console.error("record", e)));
@@ -125,7 +128,7 @@ async function record(path: string, b: Json, req: Request, env: Env, ua: string)
 		if (!EVENTS.has(name)) return;
 		await db
 			.prepare("INSERT INTO events (ts, day, vid, pid, name, label) VALUES (?, ?, ?, ?, ?, ?)")
-			.bind(now, day, vid, id, name, str(b.l, 120) || null)
+			.bind(now, day, vid, id, name, label(b.l) || null)
 			.run();
 		return;
 	}
@@ -156,7 +159,7 @@ async function record(path: string, b: Json, req: Request, env: Env, ua: string)
 			osOf(ua, device),
 			refOf(str(b.s, 60), str(b.r, 100)),
 			LANGS.has(lang) ? lang : "en",
-			str(b.bl, 16) || null,
+			/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$/.test(str(b.bl, 16)) ? str(b.bl, 16) : null,
 		)
 		.run();
 }
@@ -232,11 +235,14 @@ const REF_SOURCES: Record<string, string> = {
 	qr: "QR code",
 };
 
-/** "Google", "LinkedIn", a plain host name, or "" for direct visits. ?ref= / ?utm_source= wins. */
+/**
+ * "Google", "LinkedIn", a plain host name, or "" for direct visits. ?ref= / ?utm_source= wins.
+ * Both come from the visitor, so only word-like tags and real host names are kept.
+ */
 function refOf(source: string, host: string) {
-	if (source) return REF_SOURCES[source.toLowerCase()] ?? source.toLowerCase();
+	if (/^[a-z0-9][a-z0-9 ._-]*$/i.test(source)) return REF_SOURCES[source.toLowerCase()] ?? source.toLowerCase();
 	const h = host.toLowerCase().replace(/^www\./, "");
-	if (!h || h === "eaindrayiscoding.com") return "";
+	if (!h || h === "eaindrayiscoding.com" || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h)) return "";
 	for (const [re, name] of REF_HOSTS) if (re.test(h)) return name;
 	return h;
 }
@@ -505,7 +511,25 @@ async function sha256hex(s: string) {
 	return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
 }
 
+/** Click labels (a certificate title, a host name, a language code): plain text, no markup or control characters. */
+function label(v: unknown) {
+	// eslint-disable-next-line no-control-regex -- removing control characters is the point
+	return str(v, 120).replace(/[\u0000-\u001f\u007f<>]/g, "").trim();
+}
+
+/** False when this network has sent too many beacons this minute. Fails open: losing the limiter must not lose visits. */
+async function underLimit(env: Env, key: string) {
+	try {
+		return (await env.BEACON_LIMIT.limit({ key })).success;
+	} catch (e) {
+		console.error("rate limit", e);
+		return true;
+	}
+}
+
 async function readJson(req: Request): Promise<Json | null> {
+	// Refuse big bodies before reading them; beacons are well under 1 KB.
+	if (Number(req.headers.get("Content-Length") ?? 0) > 4000) return null;
 	const text = await req.text();
 	if (!text || text.length > 4000) return null;
 	try {

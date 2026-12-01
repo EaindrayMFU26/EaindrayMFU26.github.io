@@ -27,6 +27,17 @@ are ignored, and the admin's own device is skipped after signing in to /admin.
 `GET /stats?range=today|7d|30d|90d|12m` returns the totals for the admin panel. It needs
 `Authorization: Bearer <ADMIN_KEY>` and allows 10 wrong keys per 15 minutes per network.
 
+Abuse limits: each network may send 60 beacons a minute to each of `/v`, `/l` and `/e` (more get `429` and
+are not recorded), bodies over 4 KB are refused, and referrers, `?ref=` tags, browser languages and click
+labels are cleaned so no markup reaches the database or the admin panel.
+
+Security on the pages: GitHub Pages cannot send security headers, so `../index.html` and `../admin/index.html`
+set a Content-Security-Policy in a `<meta>` tag. The admin page allows no inline scripts (its code is in
+`admin/admin.js`) and pins the map libraries from jsDelivr with integrity hashes. Adding an outside script,
+font, image host or embed means adding it to that policy.
+
+The tests need the local admin key: copy `.dev.vars.example` to `.dev.vars` first.
+
 ## Commands
 
 ```sh
