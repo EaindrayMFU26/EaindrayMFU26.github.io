@@ -1,5 +1,6 @@
 (function(){
   'use strict';
+  if (window.top !== window.self) return; /* inside another page's frame: do nothing (see theme.js) */
   /* Where the visit counter (Cloudflare Worker in _analytics/) runs. */
   var PROD_API = 'https://eaindray-stats.medcard-api.workers.dev';
   var LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
