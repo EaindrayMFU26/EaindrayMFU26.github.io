@@ -43,9 +43,10 @@ function ask(prompt) {
 }
 
 try {
-	console.log("Choose the admin key for eaindrayiscoding.com/admin (at least 12 characters).");
+	console.log("Choose the admin key for eaindrayiscoding.com/admin: at least 16 characters, ideally a random one");
+	console.log("from a password manager, used nowhere else.");
 	const key = await ask("Admin key: ");
-	if (key.length < 12) throw new Error("Use at least 12 characters.");
+	if (key.length < 16) throw new Error("Use at least 16 characters.");
 	if ((await ask("Type it again: ")) !== key) throw new Error("The two keys do not match.");
 
 	const dir = mkdtempSync(join(tmpdir(), "eaindray-stats-"));

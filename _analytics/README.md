@@ -25,7 +25,11 @@ days or traced back to a person. Data older than 400 days is deleted daily. Bots
 are ignored, and the admin's own device is skipped after signing in to /admin.
 
 `GET /stats?range=today|7d|30d|90d|12m` returns the totals for the admin panel. It needs
-`Authorization: Bearer <ADMIN_KEY>` and allows 10 wrong keys per 15 minutes per network.
+`Authorization: Bearer <ADMIN_KEY>` and allows 10 wrong keys per 15 minutes per network. A network is an
+IPv4 address or an IPv6 /64 (one home or server gets a whole /64). Each try is recorded before the key is
+checked and counted in the same transaction, so guesses sent all at once cannot get past the limit. Networks
+are stored only as hashes with the day's salt, and the right key never counts as a try. The key itself should
+be long and random: `npm run set-admin-key` asks for at least 16 characters.
 
 Abuse limits: each network may send 60 beacons a minute to each of `/v`, `/l` and `/e` (more get `429` and
 are not recorded), bodies over 4 KB are refused, and referrers, `?ref=` tags, browser languages and click
@@ -34,7 +38,8 @@ labels are cleaned so no markup reaches the database or the admin panel.
 Security on the pages: GitHub Pages cannot send security headers, so `../index.html` and `../admin/index.html`
 set a Content-Security-Policy in a `<meta>` tag. The admin page allows no inline scripts (its code is in
 `admin/admin.js`) and pins the map libraries from jsDelivr with integrity hashes. Adding an outside script,
-font, image host or embed means adding it to that policy.
+font, image host or embed means adding it to that policy. The admin page also hides itself inside another
+site's frame (clickjacking), and keeps the key only for the browser tab unless "Keep me signed in" is ticked.
 
 The tests need the local admin key: copy `.dev.vars.example` to `.dev.vars` first.
 

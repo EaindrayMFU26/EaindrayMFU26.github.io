@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { env, SELF } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 
 const SITE = "https://eaindrayiscoding.com";
@@ -88,4 +88,55 @@ it("limits how many beacons one network can send a minute", async () => {
 	expect(statuses.slice(60)).toContain(429);
 	// Other paths have their own budget.
 	expect((await beacon("/l", { id: "test-view-0005", s: 5, d: 1 }, headers)).status).toBe(204);
+});
+
+const statsFrom = (ip: string, key: string) =>
+	SELF.fetch("https://stats.test/stats?range=7d", {
+		headers: { Origin: SITE, Authorization: `Bearer ${key}`, "CF-Connecting-IP": ip },
+	});
+
+it("allows only 10 wrong keys per network, even when they are sent all at once", async () => {
+	const codes = (await Promise.all(Array.from({ length: 25 }, () => statsFrom("198.51.100.7", "wrong-key")))).map((r) => r.status);
+	expect(codes.filter((c) => c === 401).length).toBeLessThanOrEqual(10);
+	expect(codes.filter((c) => c === 429).length).toBeGreaterThanOrEqual(15);
+});
+
+it("treats a whole IPv6 /64 as one network for the wrong-key limit", async () => {
+	for (let i = 1; i <= 10; i++) expect((await statsFrom(`2001:db8:aa:bb::${i.toString(16)}`, "wrong-key")).status).toBe(401);
+	expect((await statsFrom("2001:0db8:00aa:00bb:ffff:1:2:3", "wrong-key")).status).toBe(429);
+	// The next /64 is somebody else.
+	expect((await statsFrom("2001:db8:aa:bc::1", "wrong-key")).status).toBe(401);
+});
+
+it("does not count the right key against the limit, but a locked-out network stays locked", async () => {
+	const ip = "198.51.100.8";
+	for (let i = 0; i < 9; i++) expect((await statsFrom(ip, "wrong-key")).status).toBe(401);
+	for (let i = 0; i < 5; i++) expect((await statsFrom(ip, "local-test-key")).status).toBe(200);
+	expect((await statsFrom(ip, "wrong-key")).status).toBe(401);
+	expect((await statsFrom(ip, "local-test-key")).status).toBe(429);
+});
+
+it("stores wrong-key networks only as salted hashes, in an indexed table", async () => {
+	await statsFrom("198.51.100.9", "wrong-key");
+	const unsalted = async (s: string) =>
+		Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))), (b) => b.toString(16).padStart(2, "0"))
+			.join("")
+			.slice(0, 16);
+	const rows = (await env.DB.prepare("SELECT k FROM authfail").all<{ k: string }>()).results.map((r) => r.k);
+	expect(rows.length).toBeGreaterThan(0);
+	expect(rows).not.toContain(await unsalted("auth|198.51.100.9"));
+	const indexes = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'authfail'").all();
+	expect(indexes.results.length).toBeGreaterThan(0);
+});
+
+it("treats a whole IPv6 /64 as one network for the beacon limit", async () => {
+	const statuses: number[] = [];
+	for (let i = 1; i <= 70; i++) {
+		statuses.push((await beacon("/e", { id: "test-view-0006", n: "cv" }, { "CF-Connecting-IP": `2001:db8:cc:dd::${i.toString(16)}` })).status);
+	}
+	expect(statuses.slice(60)).toContain(429);
+});
+
+it("tells browsers not to guess content types", async () => {
+	expect((await SELF.fetch("https://stats.test/")).headers.get("X-Content-Type-Options")).toBe("nosniff");
 });

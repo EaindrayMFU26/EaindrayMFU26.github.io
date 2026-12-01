@@ -52,6 +52,7 @@ const SCHEMA = [
 	`CREATE INDEX IF NOT EXISTS events_ts ON events (ts)`,
 	`CREATE TABLE IF NOT EXISTS salts (day TEXT PRIMARY KEY, salt TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS authfail (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
+	`CREATE INDEX IF NOT EXISTS authfail_k_ts ON authfail (k, ts)`,
 ];
 
 export default {
@@ -69,7 +70,7 @@ export default {
 				if (!origins.includes(origin)) return new Response(null, { status: 403, headers: cors });
 				const ua = req.headers.get("User-Agent") ?? "";
 				if (BOT_UA.test(ua)) return new Response(null, { status: 204, headers: cors });
-				if (!(await underLimit(env, `${req.headers.get("CF-Connecting-IP") ?? ""}|${url.pathname}`))) {
+				if (!(await underLimit(env, `${networkOf(req.headers.get("CF-Connecting-IP") ?? "")}|${url.pathname}`))) {
 					return new Response(null, { status: 429, headers: cors });
 				}
 				const body = await readJson(req);
@@ -250,24 +251,35 @@ function refOf(source: string, host: string) {
 /* ───────────── stats for the admin panel ───────────── */
 
 const RANGES: Record<string, number> = { today: 1, "7d": 7, "30d": 30, "90d": 90, "12m": 365 };
+/** Wrong admin keys allowed per network in AUTH_WINDOW. */
+const AUTH_TRIES = 10;
+const AUTH_WINDOW = 15 * 60_000;
 
 async function stats(req: Request, url: URL, env: Env): Promise<Response> {
 	const db = env.DB;
 	const now = Date.now();
 
-	// At most 10 wrong keys per 15 minutes from one network.
-	const who = (await sha256hex(`auth|${req.headers.get("CF-Connecting-IP") ?? "local"}`)).slice(0, 16);
-	const fails = await db
-		.prepare("SELECT COUNT(*) AS n FROM authfail WHERE k = ? AND ts > ?")
-		.bind(who, now - 15 * 60_000)
-		.first<{ n: number }>();
-	if ((fails?.n ?? 0) >= 10) return json({ error: "Too many wrong keys. Try again in 15 minutes." }, 429);
+	// At most 10 wrong keys per 15 minutes from one network (an IPv4 address or an IPv6 /64). The network
+	// is kept only as a hash with the day's salt, like visitors, so it cannot be turned back into an address.
+	const net = networkOf(req.headers.get("CF-Connecting-IP") ?? "local");
+	const who = (await sha256hex(`${await daySalt(db, bkkDay(now))}|auth|${net}`)).slice(0, 16);
+	const since = now - AUTH_WINDOW;
+	const tooMany = () => json({ error: "Too many wrong keys. Try again in 15 minutes." }, 429);
+	const count = db.prepare("SELECT COUNT(*) AS n FROM authfail WHERE k = ? AND ts > ?").bind(who, since);
+	if (Number((await count.first<{ n: number }>())?.n ?? 0) >= AUTH_TRIES) return tooMany();
 	if (!env.ADMIN_KEY) return json({ error: "The admin key has not been set yet." }, 503);
+	// Record this try before checking the key, and count in the same transaction: tries sent all at once
+	// are counted one after another, so no more than 10 keys are ever checked per window.
+	const [claim, after] = await db.batch([
+		db.prepare("INSERT INTO authfail (k, ts) VALUES (?, ?) RETURNING rowid AS id").bind(who, now),
+		count,
+	]);
+	if (Number((after?.results[0] as { n?: number } | undefined)?.n ?? 0) > AUTH_TRIES) return tooMany();
 	const given = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
-	if (!given || !(await sameSecret(given, env.ADMIN_KEY))) {
-		await db.prepare("INSERT INTO authfail (k, ts) VALUES (?, ?)").bind(who, now).run();
-		return json({ error: "That admin key is not right." }, 401);
-	}
+	if (!given || !(await sameSecret(given, env.ADMIN_KEY))) return json({ error: "That admin key is not right." }, 401);
+	// The right key: this try does not count against the limit.
+	const id = (claim?.results[0] as { id?: number } | undefined)?.id;
+	if (id != null) await db.prepare("DELETE FROM authfail WHERE rowid = ?").bind(id).run();
 
 	const range = url.searchParams.get("range") ?? "30d";
 	const days = RANGES[range] ?? 30;
@@ -517,6 +529,24 @@ function label(v: unknown) {
 	return str(v, 120).replace(/[\u0000-\u001f\u007f<>]/g, "").trim();
 }
 
+/**
+ * The network a request comes from, for limits: the IPv4 address, or the first half (/64) of an IPv6
+ * address, since one home or server gets a whole /64 and could otherwise use a new address for every try.
+ */
+function networkOf(ip: string) {
+	const v4 = ip.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+	if (v4) return v4[1]!;
+	if (!ip.includes(":")) return ip;
+	const [head = "", tail = ""] = ip.toLowerCase().split("::");
+	const h = head ? head.split(":") : [];
+	const t = tail ? tail.split(":") : [];
+	const groups = ip.includes("::") ? [...h, ...Array<string>(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+	return `${groups
+		.slice(0, 4)
+		.map((g) => g.replace(/^0+(?=.)/, ""))
+		.join(":")}::/64`;
+}
+
 /** False when this network has sent too many beacons this minute. Fails open: losing the limiter must not lose visits. */
 async function underLimit(env: Env, key: string) {
 	try {
@@ -547,6 +577,8 @@ function corsHeaders(origin: string, allowed: string[]): Record<string, string> 
 		"Access-Control-Allow-Headers": "Authorization, Content-Type",
 		"Access-Control-Max-Age": "86400",
 		Vary: "Origin",
+		/** Not CORS, but wanted on every response: browsers must not treat these as anything but their stated type. */
+		"X-Content-Type-Options": "nosniff",
 	};
 }
 
